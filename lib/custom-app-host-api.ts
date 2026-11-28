@@ -63,7 +63,9 @@ import {
 } from "./settings-storage";
 import type { ApiConfig, VoiceApiConfig, WorldBookConfig, WorldBookEntry } from "./settings-types";
 import { createSTTSession } from "./stt-service";
-import { generateImageFromConfiguredApi } from "./image-generation-service";
+import { generateImageFromConfiguredApi, type AppUserReferenceImage } from "./image-generation-service";
+import { loadMediaBlob } from "./media-cache-storage";
+import { validateOwnedAppImageReference } from "./image-generation-reference-policy";
 import { getThemeAssetDataUrl, saveThemeAssetFromBlob } from "./theme-storage";
 import type { ThemeAssetType } from "./theme-types";
 import { synthesizeSpeech } from "./tts-service";
@@ -84,6 +86,10 @@ import {
   sanitizeBridgeDataKey,
 } from "./reality-bridge/storage";
 
+// 自定义 APP 用户参考图（ai.generateImage 的 userReferenceImageRef）的安全边界：
+// 引用登记在 APP 自己的 __media_refs 集合里，只接受图片类媒体，防止跨 APP 读媒体。
+const CUSTOM_APP_MEDIA_REFS_COLLECTION = "__media_refs";
+const CUSTOM_APP_IMAGE_REFERENCE_MAX_BYTES = 25 * 1024 * 1024;
 const CUSTOM_APP_NOTIFICATIONS_KEY = "ai_phone_custom_app_notifications_v1";
 const CUSTOM_APP_BADGES_KEY = "ai_phone_custom_app_badges_v1";
 const CUSTOM_APP_TASKS_KEY = "ai_phone_custom_app_tasks_v1";
@@ -1367,14 +1373,40 @@ export async function runCustomAppAiClassify(app: InstalledCustomApp, record: Re
   return { label, raw };
 }
 
+/**
+ * 解析 APP 传入的用户参考图引用（userReferenceImageRef）。
+ * 安全校界：只允许 APP 使用自己 media.put 存入的图片媒体——ref 必须登记在
+ * 本 APP 的 __media_refs 集合、必须以 media-store:// 开头、必须是图片且
+ * 不超过体积上限。归属不对/类型不对/已删除都会抛明确错误，不发出生图请求。
+ */
+async function resolveOwnedCustomAppUserReferenceImage(
+  app: InstalledCustomApp,
+  refValue: unknown,
+): Promise<AppUserReferenceImage | undefined> {
+  const ref = String(refValue ?? "").replace(/\u0000/g, "").trim().slice(0, 240);
+  if (!ref) return undefined;
+  const ownedRows = readCustomAppCollection(app.id, CUSTOM_APP_MEDIA_REFS_COLLECTION);
+  const media = await loadMediaBlob(ref);
+  validateOwnedAppImageReference({
+    ref,
+    ownedRows,
+    media: media
+      ? { category: media.category, mimeType: media.mimeType, bytes: media.blob?.size ?? 0 }
+      : null,
+    maxBytes: CUSTOM_APP_IMAGE_REFERENCE_MAX_BYTES,
+  });
+  return { dataUrl: await blobToDataUrl(media.blob), mimeType: media.mimeType };
+}
+
 export async function generateCustomAppImage(app: InstalledCustomApp, record: Record<string, unknown>): Promise<Record<string, unknown>> {
   const description = cleanText(record.prompt ?? record.description, 4000);
   if (!description) throw new Error("ai.generateImage 需要 prompt。");
   const characterId = cleanText(record.characterId, 160) || undefined;
   const useReferenceImage = record.useReferenceImage === true;
   const timeoutMs = optionalCustomAppTimeoutMs(record.timeoutMs);
+  const appUserReferenceImage = await resolveOwnedCustomAppUserReferenceImage(app, record.userReferenceImageRef);
   const result = await withOptionalCustomAppTimeout(timeoutMs, "ai.generateImage", signal => (
-    generateImageFromConfiguredApi({ description, characterId, useReferenceImage, signal })
+    generateImageFromConfiguredApi({ description, characterId, useReferenceImage, appUserReferenceImage, signal })
   ));
   if (!result) throw new Error("生图功能未配置或未启用，请先在小手机设置里配置生图 API。");
   return {
@@ -1384,6 +1416,11 @@ export async function generateCustomAppImage(app: InstalledCustomApp, record: Re
     prompt: result.prompt,
     revisedPrompt: result.revisedPrompt,
     usedReferenceImage: result.usedReferenceImage,
+    usedCharacterReferenceImage: result.usedCharacterReferenceImage,
+    usedUserReferenceImage: result.usedUserReferenceImage,
+    userReferenceImageRequested: result.userReferenceImageRequested,
+    userReferenceImageStatus: result.userReferenceImageStatus,
+    ...(result.userReferenceImageMessage ? { userReferenceImageMessage: result.userReferenceImageMessage } : {}),
   };
 }
 

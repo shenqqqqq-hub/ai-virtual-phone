@@ -13,6 +13,7 @@ import {
   normalizeNovelAiScale,
   normalizeNovelAiSteps,
 } from "@/lib/novelai-image-config";
+import { redactImageGenerationError } from "@/lib/image-generation-reference-policy";
 
 export const maxDuration = 120;
 
@@ -25,6 +26,7 @@ type ImageGenerationRequest = {
   size?: string;
   quality?: string;
   referenceImageDataUrl?: string;
+  referenceImageDataUrls?: string[];
   // NovelAI 专属参数
   negativePrompt?: string;
   steps?: number;
@@ -287,7 +289,7 @@ async function runNovelAiGeneration(input: ImageGenerationRequest): Promise<{ st
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status = message.toLowerCase().includes("abort") ? 504 : 502;
-    return { status, body: { error: message } };
+    return { status, body: { error: redactImageGenerationError(message) } };
   }
 }
 
@@ -301,7 +303,14 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     const baseUrl = input.baseUrl?.trim();
     const model = input.model?.trim();
     const prompt = input.prompt?.trim();
-    const hasReference = Boolean(input.referenceImageDataUrl?.trim());
+    // 多张参考图：只接受 data:image/ 开头的 dataURL，最多 2 张；旧客户端单张字段回退兼容。
+    const referenceImageDataUrls = (Array.isArray(input.referenceImageDataUrls) ? input.referenceImageDataUrls : [])
+      .filter((item): item is string => typeof item === "string" && item.startsWith("data:image/"))
+      .slice(0, 2);
+    if (referenceImageDataUrls.length === 0 && input.referenceImageDataUrl?.trim()) {
+      referenceImageDataUrls.push(input.referenceImageDataUrl);
+    }
+    const hasReference = referenceImageDataUrls.length > 0;
 
     if (!apiKey) return { status: 400, body: { error: "缺少 API Key" } };
     if (!baseUrl) return { status: 400, body: { error: "缺少 Base URL" } };
@@ -313,14 +322,20 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     let body: BodyInit;
 
     if (hasReference) {
-      const converted = dataUrlToBlob(input.referenceImageDataUrl || "");
-      if (!converted) return { status: 400, body: { error: "参考图格式无效" } };
+      const convertedImages: { blob: Blob; mimeType: string }[] = [];
+      for (const dataUrl of referenceImageDataUrls) {
+        const converted = dataUrlToBlob(dataUrl);
+        if (!converted) return { status: 400, body: { error: "参考图格式无效" } };
+        convertedImages.push(converted);
+      }
       const form = new FormData();
       form.set("model", model);
       form.set("prompt", prompt);
       if (input.size && input.size !== "auto") form.set("size", input.size);
       if (input.quality && input.quality !== "auto") form.set("quality", input.quality);
-      form.append("image", converted.blob, `reference.${converted.mimeType.split("/")[1] || "png"}`);
+      convertedImages.forEach((converted, index) => {
+        form.append("image", converted.blob, `reference-${index + 1}.${converted.mimeType.split("/")[1] || "png"}`);
+      });
       body = form;
     } else {
       headers["Content-Type"] = "application/json";
@@ -344,7 +359,7 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      return { status: 502, body: { error: `生图 API 错误 ${res.status}: ${errText.slice(0, 600)}` } };
+      return { status: 502, body: { error: redactImageGenerationError(`生图 API 错误 ${res.status}: ${errText.slice(0, 600)}`) } };
     }
 
     if (contentType.startsWith("image/")) {
@@ -374,7 +389,7 @@ async function runImageGeneration(input: ImageGenerationRequest): Promise<{ stat
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status = message.toLowerCase().includes("abort") ? 504 : 502;
-    return { status, body: { error: message } };
+    return { status, body: { error: redactImageGenerationError(message) } };
   }
 }
 
@@ -408,7 +423,7 @@ export async function POST(req: NextRequest) {
           .catch((err) => {
             const message = err instanceof Error ? err.message : String(err);
             try {
-              controller.enqueue(encoder.encode("\n" + IMAGE_STREAM_RESULT_MARKER + JSON.stringify({ httpStatus: 502, error: message })));
+              controller.enqueue(encoder.encode("\n" + IMAGE_STREAM_RESULT_MARKER + JSON.stringify({ httpStatus: 502, error: redactImageGenerationError(message) })));
             } catch { /* 流已关闭 */ }
           })
           .finally(() => {

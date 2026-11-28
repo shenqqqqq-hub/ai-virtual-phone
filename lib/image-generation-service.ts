@@ -5,6 +5,11 @@ import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { storeMediaBlob } from "./media-cache-storage";
 import { throwIfAborted } from "./abort-utils";
 import {
+  getUserReferenceImagePolicy,
+  isReferenceInputUnsupportedError,
+  redactImageGenerationError,
+} from "./image-generation-reference-policy";
+import {
   NOVELAI_COMMON_MODELS,
   getNovelAiResolution,
   normalizeNovelAiModel,
@@ -14,6 +19,9 @@ import {
   normalizeNovelAiSteps,
 } from "./novelai-image-config";
 
+export type UserReferenceImageStatus = "not_requested" | "used" | "fallback_prompt";
+export type AppUserReferenceImage = { dataUrl: string; mimeType: string };
+
 export type ImageGenerationResult = {
   mediaRef: string;
   dataUrl: string;
@@ -22,6 +30,11 @@ export type ImageGenerationResult = {
   prompt: string;
   usedReferenceImage: boolean;
   revisedPrompt?: string;
+  usedCharacterReferenceImage: boolean;
+  usedUserReferenceImage: boolean;
+  userReferenceImageRequested: boolean;
+  userReferenceImageStatus: UserReferenceImageStatus;
+  userReferenceImageMessage?: string;
 };
 
 type ExtractedImage =
@@ -241,7 +254,7 @@ async function parseImageGenerationResponse(res: Response, signal?: AbortSignal)
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 600)}`);
+    throw new Error(redactImageGenerationError(`生图 API 错误 ${res.status}: ${text.slice(0, 600)}`));
   }
 
   if (contentType.startsWith("image/")) {
@@ -323,28 +336,34 @@ export const IMAGE_GEN_PROXY_URL = (process.env.NEXT_PUBLIC_IMAGE_GEN_PROXY_URL 
 async function generateImageDirect(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImageDataUrls: string[];
   signal?: AbortSignal;
   /** 走通用代理:请求发往代理地址,真实上游放进 x-upstream-base-url 头 */
   proxyBaseUrl?: string;
 }): Promise<ImageGenerationApiResponse> {
-  const { settings, prompt, referenceImageDataUrl, signal, proxyBaseUrl } = params;
+  const { settings, prompt, referenceImageDataUrls, signal, proxyBaseUrl } = params;
   throwIfAborted(signal);
-  const hasReference = Boolean(referenceImageDataUrl);
+  const hasReference = referenceImageDataUrls.length > 0;
   const url = buildImageUrl(proxyBaseUrl || settings.baseUrl, hasReference ? "edits" : "generations");
   const headers: Record<string, string> = { Authorization: `Bearer ${settings.apiKey}` };
   if (proxyBaseUrl) headers["x-upstream-base-url"] = normalizeBaseUrl(settings.baseUrl);
   let body: BodyInit;
 
   if (hasReference) {
-    const converted = dataUrlToBlob(referenceImageDataUrl || "");
-    if (!converted) throw new Error("参考图格式无效");
+    const convertedImages: { blob: Blob; mimeType: string }[] = [];
+    for (const dataUrl of referenceImageDataUrls) {
+      const converted = dataUrlToBlob(dataUrl);
+      if (!converted) throw new Error("参考图格式无效");
+      convertedImages.push(converted);
+    }
     const form = new FormData();
     form.set("model", settings.model);
     form.set("prompt", prompt);
     if (settings.size && settings.size !== "auto") form.set("size", settings.size);
     if (settings.quality && settings.quality !== "auto") form.set("quality", settings.quality);
-    form.append("image", converted.blob, `reference.${imageExtension(converted.mimeType)}`);
+    convertedImages.forEach((converted, index) => {
+      form.append("image", converted.blob, `reference-${index + 1}.${imageExtension(converted.mimeType)}`);
+    });
     body = form;
   } else {
     headers["Content-Type"] = "application/json";
@@ -391,7 +410,7 @@ const directCorsFailedBaseUrls = new Set<string>();
 async function generateImageViaServerOrProxy(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImageDataUrls: string[];
   signal?: AbortSignal;
 }): Promise<ImageGenerationApiResponse> {
   if (IMAGE_GEN_PROXY_URL) {
@@ -424,10 +443,10 @@ async function generateImageViaServerOrProxy(params: {
 async function generateImageViaServer(params: {
   settings: ImageGenerationSettings;
   prompt: string;
-  referenceImageDataUrl: string | null;
+  referenceImageDataUrls: string[];
   signal?: AbortSignal;
 }): Promise<ImageGenerationApiResponse> {
-  const { settings, prompt, referenceImageDataUrl, signal } = params;
+  const { settings, prompt, referenceImageDataUrls, signal } = params;
   throwIfAborted(signal);
   // 防"无限卡住":函数被平台中途击杀时流可能既不关闭也不报错。
   // 总超时 180s + 断流检测(心跳每 3s 一个字节,超过 25s 没有任何字节视为断流)。
@@ -449,7 +468,8 @@ async function generateImageViaServer(params: {
         prompt,
         size: settings.size,
         quality: settings.quality,
-        referenceImageDataUrl: referenceImageDataUrl || undefined,
+        referenceImageDataUrl: referenceImageDataUrls[0] || undefined,
+        ...(referenceImageDataUrls.length > 1 ? { referenceImageDataUrls } : {}),
       }),
     });
     throwIfAborted(signal);
@@ -492,14 +512,15 @@ async function generateImageViaServer(params: {
       }
       throwIfAborted(signal);
       if (data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${data.httpStatus ?? res.status}`);
+        // 服务端 payload 报错已拼好「生图 API 错误 {httpStatus}: {error}」并脱敏过，直接透传
+        throw new Error(redactImageGenerationError(data.error || `生图 API 错误 ${data.httpStatus ?? res.status}`));
       }
     } else {
       // 非流式回退(旧服务端等)
       data = await res.json().catch(() => ({})) as ServerImagePayload;
       throwIfAborted(signal);
       if (!res.ok || data.error || !data.b64) {
-        throw new Error(data.error || `生图请求失败 ${res.status}`);
+        throw new Error(redactImageGenerationError(data.error || `生图 API 错误 ${res.status}`));
       }
     }
     return { b64: data.b64, mimeType: data.mimeType, revisedPrompt: data.revisedPrompt };
@@ -728,6 +749,7 @@ export async function generateImageFromConfiguredApi(params: {
   description: string;
   characterId?: string;
   useReferenceImage?: boolean;
+  appUserReferenceImage?: AppUserReferenceImage;
   settings?: ImageGenerationSettings;
   signal?: AbortSignal;
 }): Promise<ImageGenerationResult | null> {
@@ -770,6 +792,10 @@ export async function generateImageFromConfiguredApi(params: {
       prompt: fullPrompt,
       usedReferenceImage: false,
       revisedPrompt: data.revisedPrompt,
+      usedCharacterReferenceImage: false,
+      usedUserReferenceImage: false,
+      userReferenceImageRequested: false,
+      userReferenceImageStatus: "not_requested",
     };
   }
 
@@ -780,20 +806,58 @@ export async function generateImageFromConfiguredApi(params: {
   if (!openaiSettings.apiKey.trim() || !openaiSettings.baseUrl.trim() || !openaiSettings.model.trim()) return null;
 
   const reference = params.characterId ? settings.characterReferences[params.characterId] : undefined;
-  const rawReferenceImageDataUrl = params.useReferenceImage && reference?.assetId
+  const rawCharacterReferenceDataUrl = params.useReferenceImage && reference?.assetId
     ? await getChatImageFromIndexedDB(reference.assetId)
     : null;
   throwIfAborted(params.signal);
-  const referenceImageDataUrl = rawReferenceImageDataUrl
-    ? await normalizeReferenceImageForEdit(rawReferenceImageDataUrl)
+  const characterReferenceDataUrl = rawCharacterReferenceDataUrl
+    ? await normalizeReferenceImageForEdit(rawCharacterReferenceDataUrl)
     : null;
   throwIfAborted(params.signal);
+
+  // App 用户参考图：按模型能力决定是否真的作为图片输入；不支持则自动降级为纯提示词。
+  const appUserImage = params.appUserReferenceImage?.dataUrl ? params.appUserReferenceImage : null;
+  const userReferenceRequested = Boolean(appUserImage?.dataUrl);
+  const policy = getUserReferenceImagePolicy(openaiSettings.model);
+  let userReferenceDataUrl: string | null = null;
+  let userReferenceImageStatus: UserReferenceImageStatus = userReferenceRequested ? "fallback_prompt" : "not_requested";
+  let userReferenceImageMessage = userReferenceRequested
+    ? "当前模型不支持 App 用户参考图，已使用提示词生成。"
+    : undefined;
+  if (userReferenceRequested && policy.canAttemptImageInput && appUserImage) {
+    userReferenceDataUrl = await normalizeReferenceImageForEdit(appUserImage.dataUrl);
+    userReferenceImageStatus = "used";
+    userReferenceImageMessage = undefined;
+  }
+  throwIfAborted(params.signal);
+
   const prompt = mergePrompt(description, openaiSettings.extraPrompt);
 
-  const data = openaiSettings.requestMode === "direct"
-    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal })
-    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal });
+  // 参考图顺序固定：用户图在前、角色图在后。
+  const runGeneration = (referenceImageDataUrls: string[]) =>
+    openaiSettings.requestMode === "direct"
+      ? generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrls, signal: params.signal })
+      : generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrls, signal: params.signal });
 
+  let data: ImageGenerationApiResponse;
+  try {
+    data = await runGeneration(
+      [userReferenceDataUrl, characterReferenceDataUrl].filter((value): value is string => Boolean(value)),
+    );
+  } catch (error) {
+    // 仅「服务商不接受图片输入」类错误才降级重试一次；鉴权、限流、超时等照常抛出，不吞。
+    if (userReferenceRequested && userReferenceDataUrl && isReferenceInputUnsupportedError(error)) {
+      data = await runGeneration(characterReferenceDataUrl ? [characterReferenceDataUrl] : []);
+      userReferenceDataUrl = null;
+      userReferenceImageStatus = "fallback_prompt";
+      userReferenceImageMessage = "当前服务商未接受 App 用户参考图，已使用提示词生成。";
+    } else {
+      throw error;
+    }
+  }
+
+  const usedUserReferenceImage = Boolean(userReferenceDataUrl);
+  const usedCharacterReferenceImage = Boolean(characterReferenceDataUrl);
   throwIfAborted(params.signal);
   const mimeType = data.mimeType || "image/png";
   const blob = base64ToBlob(data.b64, mimeType);
@@ -806,8 +870,13 @@ export async function generateImageFromConfiguredApi(params: {
     blob,
     mimeType,
     prompt,
-    usedReferenceImage: Boolean(referenceImageDataUrl),
+    usedReferenceImage: usedCharacterReferenceImage || usedUserReferenceImage,
     revisedPrompt: data.revisedPrompt,
+    usedCharacterReferenceImage,
+    usedUserReferenceImage,
+    userReferenceImageRequested,
+    userReferenceImageStatus,
+    userReferenceImageMessage,
   };
 }
 
